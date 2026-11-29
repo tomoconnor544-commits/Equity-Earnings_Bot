@@ -26,10 +26,48 @@ function verdict(a, est, fmt) {
 }
 async function resultLine(e) {
   if (e.epsActual == null && e.revenueActual == null) return `⏳ <b>${e.symbol}</b>: results not posted yet (${e.date}, ${when(e)})`;
-  let px = '';
-  try { const q = await get('quote', { symbol: e.symbol }); if (q.c) px = `\n   Last close $${q.c.toFixed(2)} (${q.dp >= 0 ? '+' : ''}${q.dp.toFixed(2)}% regular session; after-hours move not included)`; } catch (_) {}
-  return `<b>${e.symbol}</b> Q${e.quarter} ${e.year}\n   EPS: ${verdict(e.epsActual, e.epsEstimate, n => '$' + n.toFixed(2))}\n   Revenue: ${verdict(e.revenueActual, e.revenueEstimate, money)}${px}`;
+  const sy = e.symbol, no = () => null;
+  const [q, surp, met, rec, hist] = await Promise.all([
+    get('quote', { symbol: sy }).catch(no), get('stock/earnings', { symbol: sy, limit: 4 }).catch(no),
+    get('stock/metric', { symbol: sy, metric: 'all' }).catch(no), get('stock/recommendation', { symbol: sy }).catch(no),
+    get('calendar/earnings', { symbol: sy, from: et(-450), to: et(0) }).catch(no)]);
+  const m = (met && met.metric) || {}, H = ((hist && hist.earningsCalendar) || []).filter(x => !(x.year === e.year && x.quarter === e.quarter));
+  const L = [`<b>${sy}</b> Q${e.quarter} ${e.year} (${when(e)})`,
+    `   EPS: ${verdict(e.epsActual, e.epsEstimate, n => '$' + n.toFixed(2))}`,
+    `   Revenue: ${verdict(e.revenueActual, e.revenueEstimate, money)}`];
+  const prev = H.find(x => x.year === e.year - 1 && x.quarter === e.quarter), g = [];
+  if (prev && prev.revenueActual && e.revenueActual != null) g.push(`revenue ${sg((e.revenueActual / prev.revenueActual - 1) * 100)} YoY`);
+  else if (m.revenueGrowthQuarterlyYoy != null) g.push(`revenue ${sg(m.revenueGrowthQuarterlyYoy)} YoY (last filing)`);
+  if (prev && prev.epsActual > 0 && e.epsActual != null) g.push(`EPS ${sg((e.epsActual / prev.epsActual - 1) * 100)} YoY`);
+  if (g.length) L.push('   Growth: ' + g.join(' · '));
+  if (Array.isArray(surp) && surp.length) { const b = surp.filter(x => x.actual >= x.estimate).length;
+    L.push(`   EPS last ${surp.length} qtrs: ${surp.map(x => x.actual >= x.estimate ? '✅' : '❌').join('')} (${b}/${surp.length} beats)`); }
+  const rh = H.filter(x => x.revenueActual != null && x.revenueEstimate != null).sort((a, b) => b.date.localeCompare(a.date)).slice(0, 4);
+  if (rh.length) L.push(`   Revenue last ${rh.length} qtrs: ${rh.map(x => x.revenueActual >= x.revenueEstimate ? '✅' : '❌').join('')} (${rh.filter(x => x.revenueActual >= x.revenueEstimate).length}/${rh.length} beats)`);
+  const mg = [['gross', m.grossMarginTTM], ['operating', m.operatingMarginTTM], ['net', m.netProfitMarginTTM]].filter(x => x[1] != null);
+  if (mg.length) L.push('   Margins (TTM): ' + mg.map(x => `${x[0]} ${x[1].toFixed(1)}%`).join(' · '));
+  const cf = []; if (m.freeCashFlowTTM != null) cf.push(`FCF (TTM) ${money(m.freeCashFlowTTM * 1e6)}`);
+  if (m.freeCashFlowPerShareTTM != null) cf.push(`FCF/share $${m.freeCashFlowPerShareTTM.toFixed(2)}`);
+  if (cf.length) L.push('   Cash flow: ' + cf.join(' · '));
+  const bs = []; if (m.currentRatioQuarterly != null) bs.push(`current ratio ${m.currentRatioQuarterly.toFixed(2)}`);
+  const de = m['totalDebt/totalEquityQuarterly']; if (de != null) bs.push(`debt/equity ${de.toFixed(2)}`);
+  if (bs.length) L.push('   Balance sheet: ' + bs.join(' · '));
+  const first = (...ks) => { for (const k of ks) if (m[k] != null) return m[k]; };
+  const v = [], add = (lab, val) => { if (typeof val === 'number') v.push(`${lab} ${val.toFixed(1)}`); };
+  add('P/E (TTM)', first('peTTM', 'peExclExtraTTM', 'peNormalizedAnnual'));
+  add('Forward P/E', first('forwardPE', 'peForwardAnnual', 'forwardPe', 'peForward'));
+  add('EV/EBITDA', first('evEbitdaTTM', 'currentEv/ebitdaTTM', 'enterpriseValueOverEBITDATTM', 'evToEbitdaTTM', 'currentEv/EbitdaTTM'));
+  add('EV/FCF', first('currentEv/freeCashFlowTTM', 'currentEv/freeCashFlowAnnual'));
+  add('P/S', first('psTTM', 'psAnnual'));
+  add('PEG', first('pegTTM', 'pegRatio', 'peg'));
+  if (v.length) L.push('   Valuation: ' + v.join(' · '));
+  const r0 = Array.isArray(rec) && rec[0];
+  if (r0) L.push(`   Analysts: ${r0.strongBuy + r0.buy} buy / ${r0.hold} hold / ${r0.sell + r0.strongSell} sell`);
+  if (q && q.c) L.push(`   Last close $${q.c.toFixed(2)} (${sg(q.dp)} regular session; after-hours move not included)`);
+  L.push('   <i>TTM and balance sheet figures come from the last filing, so they may not include this quarter yet.</i>');
+  return L.join('\n');
 }
+const sg = n => (n >= 0 ? '+' : '') + n.toFixed(1) + '%';
 const previewLine = e => `🔔 <b>${e.symbol}</b> (${e.date}, ${when(e)})\n   Est: EPS ${e.epsEstimate != null ? '$' + e.epsEstimate.toFixed(2) : 'n/a'} · Revenue ${money(e.revenueEstimate)}`;
 
 async function send(text) {
@@ -54,6 +92,12 @@ const SENT_FILE = __dirname + '/sent.json';
 const readSent = () => { try { return new Set(JSON.parse(fs.readFileSync(SENT_FILE, 'utf8'))); } catch (_) { return new Set(); } };
 
 (async () => {
+  if (MODE === 'keys') { // sends the valuation fields your Finnhub plan provides (for checking what is available)
+    const m = (await get('stock/metric', { symbol: 'NVDA', metric: 'all' })).metric || {};
+    const ks = Object.keys(m).filter(k => /pe|ev|ebitda|ps|pb|peg|margin|cash|growth/i.test(k)).sort();
+    await send('🔧 <b>Fields available (NVDA)</b>\n' + (ks.length ? ks.map(k => `${k}: ${m[k]}`).join('\n') : 'None found, the metrics endpoint returned nothing.'));
+    return;
+  }
   if (MODE === 'live') { // runs every few minutes: alert once per company when its actual results appear
     const T = et(0);
     const cal = (await get('calendar/earnings', { from: T, to: T })).earningsCalendar || [];
