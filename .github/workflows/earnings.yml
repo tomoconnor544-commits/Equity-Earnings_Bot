@@ -1,6 +1,7 @@
 name: Earnings alerts
 on:
   schedule:
+    - cron: '*/5 * * * *'         # reply to Telegram commands, around the clock
     - cron: '0 21 * * *'          # 8:00am Melbourne (AEDT): daily heads-up digest
     - cron: '*/5 10-14 * * 1-5'   # US morning reports (before the open), every 5 min
     - cron: '*/5 20-23 * * 1-5'   # US evening reports (after the close), every 5 min
@@ -28,10 +29,10 @@ jobs:
           FINNHUB_KEY: ${{ secrets.FINNHUB_KEY }}
           TG_TOKEN: ${{ secrets.TG_TOKEN }}
           TG_CHAT: ${{ secrets.TG_CHAT }}
-          MODE: ${{ github.event.inputs.mode || (github.event.schedule == '0 21 * * *' && 'morning' || 'live') }}
+          MODE: ${{ github.event.inputs.mode || (github.event.schedule == '0 21 * * *' && 'morning' || github.event.schedule == '*/5 * * * *' && 'commands' || 'live') }}
       - name: Save which alerts were sent
         run: |
           git config user.name "earnings-bot"
           git config user.email "bot@users.noreply.github.com"
-          git add sent.json 2>/dev/null || true
+          git add sent.json watchlist.txt 2>/dev/null || true
           git diff --cached --quiet || (git commit -m "update sent alerts" && git push)
