@@ -2,7 +2,7 @@
 const fs = require('fs');
 const KEY = process.env.FINNHUB_KEY, TOKEN = process.env.TG_TOKEN;
 let CHAT = process.env.TG_CHAT;
-const MODE = process.env.MODE || 'morning', DRY = !!process.env.DRY_RUN, FORCE = MODE === 'test' || process.env.FORCE === '1';
+const MODE0 = process.env.MODE || 'morning', DRY = !!process.env.DRY_RUN, FORCE = MODE0 === 'test' || process.env.FORCE === '1';
 
 const WL = new Set(fs.readFileSync(__dirname + '/watchlist.txt', 'utf8').split('\n')
   .flatMap(l => l.split('#')[0].split(/[\s,]+/)).map(s => s.trim().toUpperCase()).filter(Boolean));
@@ -91,11 +91,20 @@ async function send(text) {
 const SENT_FILE = __dirname + '/sent.json';
 const readSent = () => { try { return new Set(JSON.parse(fs.readFileSync(SENT_FILE, 'utf8'))); } catch (_) { return new Set(); } };
 
-(async () => {
+async function main(MODE = MODE0) {
   if (MODE === 'keys') { // sends the valuation fields your Finnhub plan provides (for checking what is available)
     const m = (await get('stock/metric', { symbol: 'NVDA', metric: 'all' })).metric || {};
     const ks = Object.keys(m).filter(k => /pe|ev|ebitda|ps|pb|peg|margin|cash|growth/i.test(k)).sort();
     await send('🔧 <b>Fields available (NVDA)</b>\n' + (ks.length ? ks.map(k => `${k}: ${m[k]}`).join('\n') : 'None found, the metrics endpoint returned nothing.'));
+    return;
+  }
+  if (MODE === 'demo') { // sends real alerts for the latest companies that already reported (does not touch the sent record)
+    const cal = (await get('calendar/earnings', { from: et(-14), to: et(0) })).earningsCalendar || [];
+    const done = cal.filter(e => WL.has(e.symbol) && e.epsActual != null).sort((a, b) => b.date.localeCompare(a.date)).slice(0, 3);
+    if (!done.length) { await send('🧪 Demo: no watchlist company has reported in the last 14 days.'); return; }
+    const lines = ['🧪 <b>TEST ALERT (past results, real data)</b>'];
+    for (const e of done) lines.push(await resultLine(e));
+    await send(lines.join('\n'));
     return;
   }
   if (MODE === 'live') { // runs every few minutes: alert once per company when its actual results appear
@@ -131,4 +140,70 @@ const readSent = () => { try { return new Set(JSON.parse(fs.readFileSync(SENT_FI
   if (!msg.length) { if (FORCE || MODE === 'morning') msg.push('😴 Quiet day: nothing from your watchlist reports right now.'); else return; }
   msg.push('', '<i>Dates and estimates can change; confirm with the company before trading.</i>');
   await send(msg.join('\n'));
+}
+
+
+// ---------- Telegram commands (checked at the start of every run) ----------
+const tg = (m, body) => fetch(`https://api.telegram.org/bot${TOKEN}/${m}`, body ? { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) } : undefined).then(r => r.json());
+const CMDS = [['today', 'Results so far + who reports next'], ['week', 'Watchlist reports in the next 7 days'], ['earnings', 'Next date + last result: /earnings DELL'],
+  ['demo', 'Sample alert using latest real results'], ['watchlist', 'Show your tickers'], ['add', 'Add a ticker: /add VICR'], ['remove', 'Remove a ticker'], ['status', 'Check the bot is running'], ['help', 'List commands']];
+const HELP = '🤖 <b>Earnings bot commands</b>\n' + CMDS.map(c => `/${c[0]} – ${c[1]}`).join('\n') + '\n\n<i>Replies can take up to ~10 minutes: the bot checks Telegram every 5 minutes through GitHub.</i>';
+const WLFILE = __dirname + '/watchlist.txt';
+const editWL = fn => { const out = fn(fs.readFileSync(WLFILE, 'utf8').split('\n')); if (!DRY) fs.writeFileSync(WLFILE, out.join('\n')); };
+const entryLine = e => `• <b>${e.symbol}</b> – ${when(e)} – EPS est ${e.epsEstimate != null ? '$' + e.epsEstimate.toFixed(2) : 'n/a'} · Rev est ${money(e.revenueEstimate)}`;
+
+async function handle(c, a) {
+  const T = (a[0] || '').toUpperCase();
+  if (c === '/start' || c === '/help') return send(HELP);
+  if (c === '/demo') return main('demo');
+  if (c === '/today') return main('morning');
+  if (c === '/week') {
+    const cal = ((await get('calendar/earnings', { from: et(0), to: et(7) })).earningsCalendar || []).filter(e => WL.has(e.symbol))
+      .sort((x, y) => x.date.localeCompare(y.date) || x.symbol.localeCompare(y.symbol));
+    if (!cal.length) return send('📆 Nothing from your watchlist reports in the next 7 days.');
+    const g = {}; cal.forEach(e => (g[e.date] = g[e.date] || []).push(entryLine(e)));
+    return send('📆 <b>NEXT 7 DAYS</b>\n' + Object.keys(g).map(d => `\n<b>${d}</b>\n` + g[d].join('\n')).join('\n'));
+  }
+  if (c === '/earnings') {
+    if (!/^[A-Z.\-]{1,6}$/.test(T)) return send('Use it like this: /earnings DELL');
+    const cal = (await get('calendar/earnings', { symbol: T, from: et(-120), to: et(120) })).earningsCalendar || [];
+    const next = cal.filter(e => e.date >= et(0) && e.epsActual == null).sort((x, y) => x.date.localeCompare(y.date))[0];
+    const last = cal.filter(e => e.epsActual != null).sort((x, y) => y.date.localeCompare(x.date))[0];
+    const out = [`📌 <b>${T}</b>`];
+    out.push(next ? 'Next report:\n' + previewLine(next) : 'No upcoming report date found yet.');
+    if (last) out.push('', 'Last reported:', await resultLine(last));
+    return send(out.join('\n'));
+  }
+  if (c === '/watchlist') { const t = [...WL].sort(), rows = []; for (let i = 0; i < t.length; i += 10) rows.push(t.slice(i, i + 10).join(' '));
+    return send(`📋 <b>Watchlist (${t.length})</b>\n` + rows.join('\n')); }
+  if (c === '/add' || c === '/remove') {
+    if (!/^[A-Z.\-]{1,6}$/.test(T)) return send(`Use it like this: ${c} VICR`);
+    if (c === '/add') { if (WL.has(T)) return send(`${T} is already on your watchlist.`); editWL(l => [...l, T]); WL.add(T); return send(`✅ Added ${T}. It is saved in watchlist.txt.`); }
+    if (!WL.has(T)) return send(`${T} is not on your watchlist.`);
+    editWL(l => l.map(x => x.trim().startsWith('#') ? x : x.split(/\s+/).filter(t => t.toUpperCase() !== T).join(' '))); WL.delete(T);
+    return send(`🗑 Removed ${T}.`);
+  }
+  if (c === '/status') return send(`✅ <b>Bot is running</b>\nTime: ${new Date().toLocaleString('en-AU', { timeZone: 'Australia/Melbourne' })} (Melbourne)\nWatchlist: ${WL.size} tickers\nAlerts sent so far: ${readSent().size}\nThis check: ${MODE0}`);
+  return send('Unknown command. Send /help for the list.');
+}
+
+async function commands() {
+  if (!TOKEN) return;
+  if (!DRY) await tg('setMyCommands', { commands: CMDS.map(c => ({ command: c[0], description: c[1] })) }).catch(() => {});
+  const ups = (await tg('getUpdates')).result || [];
+  if (!ups.length) return;
+  if (!DRY) await tg(`getUpdates?offset=${Math.max(...ups.map(u => u.update_id)) + 1}&limit=1`); // mark as read so they are not repeated
+  for (const u of ups) {
+    const m = u.message; if (!m || !m.text || !m.text.startsWith('/')) continue;
+    if (CHAT && String(m.chat.id) !== String(CHAT)) continue; // only answer you
+    CHAT = CHAT || m.chat.id;
+    const [cmd, ...args] = m.text.trim().split(/\s+/);
+    try { await handle(cmd.toLowerCase().replace(/@.*/, ''), args); }
+    catch (e) { await send('⚠️ That command failed: ' + e.message); }
+  }
+}
+
+(async () => {
+  await commands();
+  if (MODE0 !== 'commands') await main();
 })().catch(e => { console.error(e); process.exit(1); });
